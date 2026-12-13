@@ -53,6 +53,18 @@ class ReportDB(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 
+class SlotReservationDB(Base):
+    """A department slot held by a patient until released_at is set."""
+
+    __tablename__ = "slot_reservations"
+
+    id = Column(Integer, primary_key=True, index=True)
+    patient_id = Column(String(64), index=True, nullable=False)
+    department_id = Column(String(16), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    released_at = Column(DateTime, nullable=True)
+
+
 def _seed_departments() -> None:
     departments = [
         {

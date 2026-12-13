@@ -34,4 +34,10 @@ MODEL_NAME = os.getenv("MODEL_NAME", "gemma4:31b-cloud")
 
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "ollama")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-GEMINI_MODEL_NAME = os.getenv("GEMINI_MODEL_NAME", "gemini-2.0-flash")
+GEMINI_MODEL_NAME = os.getenv("GEMINI_MODEL_NAME", "gemini-3.6-flash")
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
+ANTHROPIC_MODEL_NAME = os.getenv("ANTHROPIC_MODEL_NAME", "claude-opus-5-5")
+LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "30"))
+
+# Shared secret clients send in the X-API-Key header. Requests are refused while unset.
+API_KEY = os.getenv("API_KEY", "")

@@ -19,9 +19,10 @@ To ensure atomicity and consistency, the project uses a **Session Passing** patt
 3. **Commit**: The **Service Layer** is responsible for calling `db.commit()` after all related storage operations are complete.
 4. **Rollback**: Services should wrap transactional logic in `try...except` blocks and call `db.rollback()` on failure.
 
-### LLM Integration (Ollama)
-- **Prompting**: LLMs are instructed to return results strictly in JSON format.
-- **Parsing**: Always use `app.utilities.json_utils.json_from_llm()` to parse LLM responses. This utility handles the removal of markdown code blocks (e.g., ` ```json `) and provides safe fallbacks.
+### LLM Integration
+- **Providers**: Ollama, Gemini and Anthropic strategies live in `app/services/llm/`; `LLM_PROVIDER` selects one.
+- **Output**: Each strategy returns a validated `TriageAssessment` using structured output. No manual JSON parsing.
+- **Errors**: Strategies let exceptions propagate; `assess_symptoms_llm()` is the single error boundary and raises `LLMUnavailableError`, which `POST /triage` returns as 503 (or 504 on timeout) without storing a report.
 
 ## 🛠️ Development Workflow
 
@@ -39,5 +40,5 @@ To ensure atomicity and consistency, the project uses a **Session Passing** patt
 
 ## 🚩 Common Pitfalls
 - **Session Leaks**: Do not open new sessions inside storage functions if a session was passed from the service layer.
-- **JSON Parsing**: Never use `json.loads()` directly on LLM output; always use the `json_utils` helper to avoid crashes caused by markdown formatting.
+- **LLM Output**: Don't hand-parse model text; use structured output with `TriageAssessment`.
 - **Implicit Returns**: Ensure all utility functions (especially JSON parsers) have explicit return statements for all paths to avoid returning `None`.

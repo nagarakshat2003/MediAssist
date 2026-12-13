@@ -16,16 +16,20 @@ sqlalchemy.create_engine = mock_create_engine
 
 # Configure database URL to use an in-memory SQLite DB.
 os.environ["DATABASE_URL"] = "sqlite://"
+os.environ["API_KEY"] = "test-api-key"
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from main import app
+from app import config
 from app.db import Base, engine, _seed_departments, SessionLocal, DepartmentDB
 from app.models.triage import SymptomSubmission
 from app.services.llm.base import TriageAssessment
+from app.services.red_flag_service import detect_red_flags
 
-client = TestClient(app)
+client = TestClient(app, headers={"X-API-Key": "test-api-key"})
 
 
 @pytest.fixture(autouse=True)
@@ -152,11 +156,26 @@ def test_triage_llm_success(mock_get_strategy):
     assert data["estimated_wait_minutes"] == 60
 
 
+def _slots_in_use():
+    session = SessionLocal()
+    try:
+        return sum(d.available_slots for d in session.query(DepartmentDB).all())
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize(
+    "error, status_code",
+    [
+        (Exception("Ollama is not running"), 503),
+        (httpx.ReadTimeout("timed out"), 504),
+    ],
+)
 @patch("app.services.llm_triage_service.get_llm_strategy")
-def test_triage_llm_failure_fallback(mock_get_strategy):
-    """Verify that an LLM failure is caught and falls back to a STANDARD triage level."""
-    # Mock LLM API raising a connection error
-    _mock_llm_strategy(mock_get_strategy, side_effect=Exception("Ollama is not running"))
+def test_triage_llm_failure_returns_error(mock_get_strategy, error, status_code):
+    """An LLM failure is reported as an error; no report is stored and no slot is taken."""
+    _mock_llm_strategy(mock_get_strategy, side_effect=error)
+    slots_before = _slots_in_use()
 
     payload = {
         "patient_id": "P-LLM-FAIL",
@@ -166,13 +185,13 @@ def test_triage_llm_failure_fallback(mock_get_strategy):
     }
 
     response = client.post("/triage", json=payload)
-    assert response.status_code == 200  # Endpoint should succeed by falling back
-    
-    data = response.json()
-    assert data["triage_level"] == "STANDARD"  # Default fallback level
-    assert data["confidence_score"] == 0.0
-    assert not data["red_flags"]
-    assert data["matched_departement"] == "General Practice"
+    assert response.status_code == status_code
+    assert response.headers["Retry-After"] == "30"
+    assert "No triage was recorded" in response.json()["detail"]
+    assert "Ollama is not running" not in response.json()["detail"]
+
+    assert client.get("/report/P-LLM-FAIL").status_code == 404
+    assert _slots_in_use() == slots_before
 
 
 # ==========================================
@@ -216,11 +235,12 @@ def test_department_capacity_selection(mock_get_strategy):
     # Now Emergency Department has 1 slot remaining.
     # Pediatrics has 2 slots remaining.
     # Cardiology has 1 slot remaining.
-    # Pediatrics now has the most slots (2), so it must be selected!
+    # Pediatrics has the most slots but is for children, so the adult goes to
+    # Cardiology (tied with Emergency Department at 1, first alphabetically).
     payload3 = {"patient_id": "P3", "symptoms": "Chest pain only.", "age": 35, "gender": "male"}
     res3 = client.post("/triage", json=payload3).json()
-    assert res3["matched_departement"] == "Pediatrics"
-    assert res3["capacity_flag"] == "MEDIUM"  # slots_before = 2
+    assert res3["matched_departement"] == "Cardiology"
+    assert res3["capacity_flag"] == "LOW"  # slots_before = 1
 
 
 @patch("app.services.llm_triage_service.get_llm_strategy")
@@ -294,3 +314,102 @@ def test_escalate_patient():
     assert "escalated to EMERGENCY level" in data["message"]
     assert data["triage_level"] == "EMERGENCY"
     assert "report_id" in data
+
+
+# ==========================================
+# 5. REGRESSION TESTS
+# ==========================================
+
+def _submit(patient_id, symptoms="chest pain and shortness of breath", age=45):
+    payload = {"patient_id": patient_id, "symptoms": symptoms, "age": age, "gender": "male"}
+    response = client.post("/triage", json=payload)
+    assert response.status_code == 200
+    return response.json()
+
+
+def _slots():
+    db = SessionLocal()
+    try:
+        return {d.name: d.available_slots for d in db.query(DepartmentDB).all()}
+    finally:
+        db.close()
+
+
+ESCALATION = {"reason": "Worsening", "requested_by": "Nurse Kelly"}
+
+
+@patch("app.services.llm_triage_service.get_llm_strategy")
+def test_escalation_updates_the_report(mock_get_strategy):
+    _mock_llm_strategy(mock_get_strategy, triage_level="STANDARD", confidence_score=0.8, reasoning="Cough.")
+    _submit("P-UP", symptoms="cough")
+
+    assert client.post("/escalate/P-UP", json=ESCALATION).status_code == 200
+
+    report = client.get("/report/P-UP").json()
+    assert report["triage_level"] == "EMERGENCY"
+    assert "MANUAL_ESCALATION" in report["red_flags"]
+    assert report["matched_departement"] == "Emergency Department"
+    assert _slots()["General Practice"] == 5  # the earlier slot was released
+
+
+def test_resubmission_holds_only_one_slot_and_discharge_releases_it():
+    before = _slots()
+    _submit("P-ONE")
+    _submit("P-ONE")
+    assert sum(_slots().values()) == sum(before.values()) - 1
+
+    assert client.post("/discharge/P-ONE").json()["slots_released"] == 1
+    assert _slots() == before
+    assert client.post("/discharge/P-ONE").status_code == 404
+
+
+def test_emergency_without_capacity_is_not_sent_to_a_department():
+    reports = [_submit(f"P-{i}") for i in range(7)]
+
+    assert "Pediatrics" not in [r["matched_departement"] for r in reports]
+    last = reports[-1]
+    assert last["capacity_flag"] == "NO_CAPACITY"
+    assert last["recommended_action"].startswith("No department slot is available")
+    assert last["estimated_wait_minutes"] is None
+
+
+@pytest.mark.parametrize("symptoms, age, flag", [
+    ("chest pain and short of breath", 50, "CARDIAC_EVENT_RISK"),
+    ("chest pain, can't breathe", 50, "CARDIAC_EVENT_RISK"),
+    ("Crushing pain in my chest, cannot breathe", 50, "CARDIAC_EVENT_RISK"),
+    ("chest tightness and difficulty breathing", 50, "CARDIAC_EVENT_RISK"),
+    ("slurred speech", 70, "STROKE_RISK"),
+    ("my face is drooping", 70, "STROKE_RISK"),
+    ("weakness in my left arm", 70, "STROKE_RISK"),
+    ("fever of 103F", 4, "PEDIATRIC_HIGH_FEVER"),
+    ("temperature 39.5", 4, "PEDIATRIC_HIGH_FEVER"),
+    ("no appetite, slurred speech", 70, "STROKE_RISK"),
+    ("no arm weakness, just a cold", 30, None),
+    ("denies chest pain, some shortness of breath", 30, None),
+    ("fever for 40 minutes", 4, None),
+    ("fever of 38.5", 4, None),
+    ("no fever, weighs 40 kg", 4, None),
+])
+def test_red_flag_wording(symptoms, age, flag):
+    result = detect_red_flags(SymptomSubmission(patient_id="x", symptoms=symptoms, age=age, gender="f"))
+    assert (result[1] if result else None) == flag
+
+
+def test_requests_need_a_valid_api_key():
+    anonymous = TestClient(app)
+    assert anonymous.get("/report/P-1").status_code == 401
+    assert anonymous.post("/escalate/P-1", json=ESCALATION).status_code == 401
+    assert anonymous.get("/report/P-1", headers={"X-API-Key": "wrong"}).status_code == 401
+    assert anonymous.get("/").status_code == 200
+
+
+def test_requests_are_refused_when_no_api_key_is_configured(monkeypatch):
+    monkeypatch.setattr(config, "API_KEY", "")
+    assert client.get("/report/P-1").status_code == 503
+
+
+@patch("app.controllers.triage_controller.process_triage_submission", side_effect=RuntimeError("secret detail"))
+def test_server_errors_do_not_expose_details(_mock_process):
+    response = client.post("/triage", json={"patient_id": "x", "symptoms": "cough", "age": 30, "gender": "f"})
+    assert response.status_code == 500
+    assert "secret detail" not in response.text

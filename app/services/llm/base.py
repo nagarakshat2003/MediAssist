@@ -1,14 +1,23 @@
 from abc import ABC, abstractmethod
+from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 from app.models.triage import SymptomSubmission
 
 
 class TriageAssessment(BaseModel):
-    triage_level: str
-    confidence_score: float
+    triage_level: Literal["EMERGENCY", "URGENT", "STANDARD", "SELF_CARE"]
+    confidence_score: float = Field(ge=0.0, le=1.0)
     reasoning: str
+
+    @field_validator("triage_level", mode="before")
+    @classmethod
+    def _normalise_level(cls, value):
+        # Accept harmless variants such as "Emergency" or "self-care"; reject anything else.
+        if isinstance(value, str):
+            return value.strip().upper().replace("-", "_").replace(" ", "_")
+        return value
 
 
 class LLMTriageStrategy(ABC):

@@ -35,6 +35,10 @@ def setup_logging():
     root_logger.addHandler(console_handler)
     root_logger.addHandler(file_handler)
 
+    # SDK debug logs include request bodies, which here contain patient symptoms.
+    for name in ("anthropic", "google_genai", "httpx", "httpx2", "httpcore", "httpcore2", "urllib3"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
     return root_logger
 
 # Initialize once when the module is imported

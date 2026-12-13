@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: [3.9, "3.10", "3.11"]
+        python-version: ["3.10", "3.11", "3.12"]
 
     steps:
     - uses: actions/checkout@v4
@@ -35,10 +35,11 @@ jobs:
       run: |
         pytest tests/ -v
 
-build-docker:
+  build-docker:
     needs: test
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main'
+    # Publishes an image, so it only runs once the PUBLISH_DOCKER repository variable is 'true'.
+    if: github.ref == 'refs/heads/main' && vars.PUBLISH_DOCKER == 'true'
     steps:
     - uses: actions/checkout@v4
     
@@ -56,4 +57,4 @@ build-docker:
       with:
         context: .
         push: true
-        tags: your-dockerhub-username/mediassist:latest
+        tags: ${{ secrets.DOCKERHUB_USERNAME }}/mediassist:latest
