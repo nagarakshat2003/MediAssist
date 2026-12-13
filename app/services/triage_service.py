@@ -4,138 +4,120 @@ This layer contains the business logic for handling triage operations.
 """
 
 from typing import Optional
+
+from sqlalchemy.orm import Session
+
 from app.models.triage import SymptomSubmission, TriageReport, EscalationRequest, Report
-from app.services.department_service import match_department_for_triage_level
-from app.storage import save_triage_report, save_structured_report, get_latest_triage_report as load_latest_triage_report
+from app.services.department_service import (
+    ADULT_AGE,
+    match_department_for_triage_level,
+    release_patient_slots,
+)
+from app.services.llm_triage_service import assess_symptoms_llm
+from app.services.red_flag_service import detect_red_flags
+from app.storage import get_latest_structured_report, save_triage_report, save_structured_report
+
+MANUAL_ESCALATION = "MANUAL_ESCALATION"
 
 
-def _recommended_action(triage_level: str) -> str:
+def _recommended_action(triage_level: str, has_department: bool) -> str:
+    if triage_level == "SELF_CARE":
+        return "Follow self-care guidance and contact a provider if symptoms worsen."
     if triage_level == "EMERGENCY":
-        return "Proceed to the assigned department immediately."
+        if has_department:
+            return "Proceed to the assigned department immediately."
+        return "No department slot is available. Seek emergency care immediately and alert clinical staff."
     if triage_level == "URGENT":
-        return "Seek care at the assigned department as soon as possible."
-    if triage_level == "STANDARD":
+        if has_department:
+            return "Seek care at the assigned department as soon as possible."
+        return "No department slot is available. Alert clinical staff or seek urgent care elsewhere."
+    if has_department:
         return "Schedule an appointment with the assigned department."
-    return "Follow self-care guidance and contact a provider if symptoms worsen."
+    return "No department slot is currently available. Contact the clinic to arrange an appointment."
 
 
-def _estimated_wait(triage_level: str) -> int:
-    if triage_level == "EMERGENCY":
-        return 5
-    if triage_level == "URGENT":
-        return 20
-    if triage_level == "STANDARD":
-        return 60
-    return 120
+def _estimated_wait(triage_level: str, has_department: bool) -> Optional[int]:
+    """None means no estimate can be given."""
+    if not has_department and triage_level != "SELF_CARE":
+        return None
+    return {"EMERGENCY": 5, "URGENT": 20, "STANDARD": 60}.get(triage_level, 120)
 
 
-def _assign_department(report: TriageReport) -> tuple[Optional[str], str]:
-    department, capacity_flag = match_department_for_triage_level(report.triage_level)
-    if department is None:
-        report.reasoning = (
-            report.reasoning.strip() + " No department is currently available for this triage level."
-        )
-        return None, capacity_flag
-
-    report.department_id = department.department_id
-    report.department_name = department.name
-    report.reasoning = (
-        report.reasoning.strip() + f" Assigned to {department.name}."
+def _assign_and_save(
+    report: TriageReport, red_flags: list[str], is_child: bool, db: Session
+) -> Report:
+    """Reserve a department and persist both report records. Does not commit."""
+    department, capacity_flag = match_department_for_triage_level(
+        report.triage_level, report.patient_id, is_child, db
     )
-    return department.name, capacity_flag
-
-
-def process_triage_submission(submission: SymptomSubmission, db=None) -> Report:
-    """
-    Process a symptom submission and generate a structured triage report.
-
-    Args:
-        submission: SymptomSubmission object containing patient symptoms
-        db: Optional database session for transaction management
-
-    Returns:
-        Report: The structured triage report for frontend and database storage
-    """
-    from app.services.red_flag_service import detect_red_flags
-    from app.services.llm_triage_service import assess_symptoms_llm
-
-    red_flags: list[str] = []
-    report: TriageReport
-
-    # 1. Check for red flags first (Safety Override)
-    red_flag_result = detect_red_flags(submission)
-    if red_flag_result:
-        triage_level, flag, reasoning = red_flag_result
-        red_flags = [flag]
-        report = TriageReport(
-            patient_id=submission.patient_id,
-            triage_level=triage_level,
-            confidence_score=1.0,
-            reasoning=reasoning,
-            flag=flag
-        )
+    if department is None:
+        report.reasoning = report.reasoning.strip() + " No department is currently available for this triage level."
     else:
-        # 2. Fallback to LLM assessment
-        triage_level, confidence, reasoning = assess_symptoms_llm(submission)
-        report = TriageReport(
-            patient_id=submission.patient_id,
-            triage_level=triage_level,
-            confidence_score=confidence,
-            reasoning=reasoning
-        )
+        report.department_id = department.department_id
+        report.department_name = department.name
+        report.reasoning = report.reasoning.strip() + f" Assigned to {department.name}."
 
-    matched_department, capacity_flag = _assign_department(report)
-    save_triage_report(report, db=db)
-
+    has_department = department is not None
     structured_report = Report(
         patient_id=report.patient_id,
         triage_level=report.triage_level,
         confidence_score=report.confidence_score,
         red_flags=red_flags,
-        matched_departement=matched_department,
-        recommended_action=_recommended_action(report.triage_level),
-        estimated_wait_minutes=_estimated_wait(report.triage_level),
+        matched_departement=report.department_name,
+        recommended_action=_recommended_action(report.triage_level, has_department),
+        estimated_wait_minutes=_estimated_wait(report.triage_level, has_department),
         capacity_flag=capacity_flag,
     )
-
+    save_triage_report(report, db=db)
     save_structured_report(structured_report, db=db)
-    
-    if db is not None:
-        db.commit()
-    
     return structured_report
 
 
+def process_triage_submission(submission: SymptomSubmission, db: Session) -> Report:
+    """Assess a symptom submission and generate a structured triage report."""
+    red_flags: list[str] = []
 
-def get_latest_triage_report(patient_id: str) -> Optional[TriageReport]:
-    """
-    Retrieve the latest triage report for a given patient.
+    # 1. Check for red flags first (Safety Override). The LLM runs before any database
+    #    write, so no write lock is held while waiting for it.
+    red_flag_result = detect_red_flags(submission)
+    if red_flag_result:
+        triage_level, flag, reasoning = red_flag_result
+        red_flags = [flag]
+        confidence = 1.0
+    else:
+        # 2. Fallback to LLM assessment. Raises LLMUnavailableError if the model cannot
+        #    assess; nothing has been written yet, so no report or slot is left behind.
+        result = assess_symptoms_llm(submission)
+        triage_level, confidence, reasoning = result.triage_level, result.confidence_score, result.reasoning
+        flag = None
 
-    Args:
-        patient_id: ID of the patient
-
-    Returns:
-        TriageReport or None: The latest triage report if found, otherwise None
-    """
-    return load_latest_triage_report(patient_id)
+    report = TriageReport(
+        patient_id=submission.patient_id,
+        triage_level=triage_level,
+        confidence_score=confidence,
+        reasoning=reasoning,
+        flag=flag,
+    )
+    try:
+        structured_report = _assign_and_save(report, red_flags, submission.age < ADULT_AGE, db)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return structured_report
 
 
 def escalate_patient_to_emergency(
-    patient_id: str,
-    escalation_request: EscalationRequest,
-    db=None
-) -> TriageReport:
-    """
-    Escalate a patient to emergency level and create an emergency report.
+    patient_id: str, escalation_request: EscalationRequest, db: Session
+) -> tuple[TriageReport, Report]:
+    """Escalate a patient to EMERGENCY and make it the patient's current report."""
+    previous = get_latest_structured_report(patient_id, db=db)
+    red_flags = list(previous.red_flags) if previous else []
+    if MANUAL_ESCALATION not in red_flags:
+        red_flags.append(MANUAL_ESCALATION)
+    # Age is not stored; a patient previously sent to Pediatrics is still a child.
+    is_child = previous is not None and previous.matched_departement == "Pediatrics"
 
-    Args:
-        patient_id: ID of the patient to escalate
-        escalation_request: EscalationRequest containing optional notes
-        db: Optional database session for transaction management
-
-    Returns:
-        TriageReport: The emergency triage report created
-    """
     report = TriageReport(
         patient_id=patient_id,
         triage_level="EMERGENCY",
@@ -144,11 +126,23 @@ def escalate_patient_to_emergency(
             f"Manual escalation requested by {escalation_request.requested_by}. "
             f"Reason: {escalation_request.reason}"
         ),
-        flag="MANUAL_ESCALATION"
+        flag=MANUAL_ESCALATION,
     )
-    saved_report = save_triage_report(report, db=db)
-
-    if db is not None:
+    try:
+        structured_report = _assign_and_save(report, red_flags, is_child, db)
         db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return report, structured_report
 
-    return saved_report
+
+def discharge_patient(patient_id: str, db: Session) -> int:
+    """Release the patient's department slot. Returns the number of slots released."""
+    try:
+        released = release_patient_slots(patient_id, db)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return released

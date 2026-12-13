@@ -7,6 +7,7 @@ requests==2.31.0
 langchain-core==1.5.3
 langchain-ollama==1.1.0
 langchain-google-genai==4.3.2
+anthropic==2.14.0
 
 # Development/testing dependencies
 pytest==8.0.0

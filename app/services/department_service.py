@@ -1,45 +1,64 @@
+from datetime import datetime
 from typing import Optional
 
-from app.db import SessionLocal, DepartmentDB
+from sqlalchemy.orm import Session
+
+from app.db import DepartmentDB
+from app.storage import (
+    close_slot_reservation,
+    decrement_department_slot,
+    get_active_reservations,
+    increment_department_slot,
+    list_departments,
+    save_slot_reservation,
+)
+
+PEDIATRIC_SPECIALTY = "Child Health"
+ADULT_AGE = 18
 
 
-def match_department_for_triage_level(triage_level: str) -> tuple[Optional[DepartmentDB], str]:
-    """Find the first available department for the triage level and reserve one slot.
+def _capacity_flag(slots_before: int) -> str:
+    if slots_before >= 3:
+        return "HIGH"
+    if slots_before == 2:
+        return "MEDIUM"
+    return "LOW"
 
+
+def release_patient_slots(patient_id: str, db: Session) -> int:
+    """Free every slot the patient holds. Returns the number released. Does not commit."""
+    released = 0
+    for reservation in get_active_reservations(patient_id, db):
+        if close_slot_reservation(reservation.id, datetime.utcnow(), db):
+            increment_department_slot(reservation.department_id, db)
+            released += 1
+    return released
+
+
+def match_department_for_triage_level(
+    triage_level: str, patient_id: str, is_child: bool, db: Session
+) -> tuple[Optional[DepartmentDB], str]:
+    """Reserve one slot in a suitable department. Does not commit.
+
+    A patient holds at most one slot, so any earlier one is released first.
     Returns a tuple of (department, capacity_flag).
     """
-    db = SessionLocal()
-    try:
-        departments = (
-            db.query(DepartmentDB)
-            .filter(DepartmentDB.available_slots > 0)
-            .all()
-        )
+    release_patient_slots(patient_id, db)
 
-        # Match by accepted triage levels and prefer departments with more available slots.
-        candidates = [
-            dept for dept in departments
-            if dept.accepts_triage_levels and triage_level in dept.accepts_triage_levels
-        ]
-        if not candidates:
-            return None, "NO_CAPACITY"
+    candidates = [
+        dept for dept in list_departments(db)
+        if dept.available_slots > 0
+        and triage_level in (dept.accepts_triage_levels or [])
+        and (is_child or dept.specialty != PEDIATRIC_SPECIALTY)
+    ]
+    # Prefer departments with more available slots, then alphabetical order.
+    candidates.sort(key=lambda dept: (-dept.available_slots, dept.name))
 
-        candidates.sort(key=lambda dept: (-dept.available_slots, dept.name))
-        chosen = candidates[0]
-        slots_before = chosen.available_slots
-        if slots_before <= 0:
-            return None, "NO_CAPACITY"
+    for dept in candidates:
+        # The decrement is atomic; it fails if another request took the last slot.
+        if decrement_department_slot(dept.department_id, db):
+            db.refresh(dept)
+            save_slot_reservation(patient_id, dept.department_id, db)
+            return dept, _capacity_flag(dept.available_slots + 1)
 
-        if slots_before >= 3:
-            capacity_flag = "HIGH"
-        elif slots_before == 2:
-            capacity_flag = "MEDIUM"
-        else:
-            capacity_flag = "LOW"
-
-        chosen.available_slots = slots_before - 1
-        db.commit()
-        db.refresh(chosen)
-        return chosen, capacity_flag
-    finally:
-        db.close()
+    return None, "NO_CAPACITY"
