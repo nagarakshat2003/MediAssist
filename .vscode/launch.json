@@ -5,10 +5,26 @@
             "name": "Python: FastAPI",
             "type": "python",
             "request": "launch",
+            "python": "/mnt/7CFEE5D8FEE58AAA/Documents/Projects/MediAssist/.venv/bin/python",
             "module": "uvicorn",
             "args": [
                 "main:app",
                 "--reload"
+            ],
+            "jinja": true,
+            "env": {
+                "PYTHONPATH": "${workspaceFolder}"
+            },
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "Python: FastAPI (Debug, no reload)",
+            "type": "python",
+            "request": "launch",
+            "python": "/mnt/7CFEE5D8FEE58AAA/Documents/Projects/MediAssist/.venv/bin/python",
+            "module": "uvicorn",
+            "args": [
+                "main:app"
             ],
             "jinja": true,
             "env": {

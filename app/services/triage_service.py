@@ -122,7 +122,8 @@ def get_latest_triage_report(patient_id: str) -> Optional[TriageReport]:
 
 def escalate_patient_to_emergency(
     patient_id: str,
-    escalation_request: EscalationRequest
+    escalation_request: EscalationRequest,
+    db=None
 ) -> TriageReport:
     """
     Escalate a patient to emergency level and create an emergency report.
@@ -130,6 +131,7 @@ def escalate_patient_to_emergency(
     Args:
         patient_id: ID of the patient to escalate
         escalation_request: EscalationRequest containing optional notes
+        db: Optional database session for transaction management
 
     Returns:
         TriageReport: The emergency triage report created
@@ -144,4 +146,9 @@ def escalate_patient_to_emergency(
         ),
         flag="MANUAL_ESCALATION"
     )
-    return save_triage_report(report)
+    saved_report = save_triage_report(report, db=db)
+
+    if db is not None:
+        db.commit()
+
+    return saved_report

@@ -26,6 +26,8 @@ def save_triage_report(report: TriageReport, db=None) -> TriageReport:
         session.add(db_report)
         if db is None:
             session.commit()
+        else:
+            session.flush()
         session.refresh(db_report)
         return TriageReport(
             report_id=db_report.report_id,
@@ -57,6 +59,8 @@ def save_structured_report(report: Report, db=None) -> Report:
         session.add(db_report)
         if db is None:
             session.commit()
+        else:
+            session.flush()
         session.refresh(db_report)
         return report
     finally:
